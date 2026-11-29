@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Rogsiel/medic/internal/check"
+	"github.com/Rogsiel/medic/internal/redact"
 	"github.com/Rogsiel/medic/internal/spec"
 	"github.com/Rogsiel/medic/internal/units"
 )
@@ -197,15 +198,21 @@ func Load(path string, src []byte, opts Options) (*Config, error) {
 	if root.Kind == spec.Map && root.Get("version") != nil && root.Get("checks") != nil {
 		checkGraph(d, cfg.Checks)
 	}
-	if err := d.Err(); err != nil {
-		return nil, err
-	}
-	cfg.applyDefaults()
 	for _, name := range cfg.Secrets {
 		if v, ok := lookup(name); ok && v != "" {
 			cfg.SecretValues = append(cfg.SecretValues, v)
 		}
 	}
+	if err := d.Err(); err != nil {
+		mask := redact.New(cfg.SecretValues)
+		errs := d.Errs
+		for i := range errs {
+			errs[i].Path = redact.String(mask, errs[i].Path)
+			errs[i].Msg = redact.String(mask, errs[i].Msg)
+		}
+		return nil, errs
+	}
+	cfg.applyDefaults()
 	return cfg, nil
 }
 

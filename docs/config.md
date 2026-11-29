@@ -73,20 +73,23 @@ Quantities are strings with a unit; bare numbers are rejected so nothing is ambi
 ## Environment variables and secrets
 
 `${VAR}` is replaced in any string value. An unset variable is an error; use `${VAR:-default}` for a fallback
-and `$${` for a literal `${`. Variables listed under `secrets:` are masked as `***` in every output.
+and `$${` for a literal `${`. Declared secret values of at least four bytes are masked as `***` in validation diagnostics and check reports.
 
 ## Ordering and retries
 
 All checks run in parallel (up to `concurrency`). `depends_on` makes a check wait until its dependencies
 pass or warn; if one fails or is skipped, the dependent is skipped. `timeout` bounds one attempt; `retry`
-repeats a failing check (`{until: 60s}` or `{attempts: 3}`). `--wait 2m` applies `retry.until` to every
-check without its own retry.
+repeats a failing check (`{until: 60s}` or `{attempts: 3}`). `--wait 2m` supplies a per-check
+retry window to checks without their own retry. This window starts with the first attempt and does not cut off an
+attempt already in progress. Use `--deadline 3m` to cap the entire run, including queued checks, dependencies
+and retries. On expiry, unfinished checks that started fail and those that never started are skipped. The run exits
+unhealthy even if the active check has `allow_failure`. In watch mode the deadline applies to each iteration.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Healthy (warnings allowed unless `fail_on: warning`) |
-| 1 | A check failed (or warned with `fail_on: warning`) |
+| 1 | A check failed, a run was interrupted or hit its deadline, or `fail_on: warning` rejected a warning |
 | 2 | Config or usage error |
 | 3 | Internal error in medic |

@@ -66,7 +66,8 @@ medic list                  # ids, types, targets, dependencies, tags
 medic explain http          # reference for a check type
 medic schema                # JSON Schema for medic.yaml (also: report, exec-output)
 
-medic --wait 2m                         # retry failing checks for up to 2 minutes
+medic --wait 2m                         # default retry window for each check
+medic --wait 2m --deadline 3m            # cap the whole run at 3 minutes
 medic --only api                        # api plus everything it depends on
 medic --skip tag:slow                   # skip by id or tag (dependents are skipped too)
 medic -o junit=medic.xml -o json=-      # reports to files or stdout (human output moves to stderr)
@@ -103,14 +104,14 @@ Full reference: [docs/config.md](docs/config.md).
 - **Ordering by dependency.** Everything runs in parallel; `depends_on` makes a check wait, and skips it if a
   dependency fails.
 - **Environment, not variants.** `${VAR}` / `${VAR:-default}` fill in per-environment values; unset variables are
-  errors. Values of variables listed in `secrets:` are masked in all output.
+  errors. Declared secret values of at least four bytes are masked in validation diagnostics and check reports.
 - **Custom checks.** An `exec` check with `output: json` lets any script report
   `{"status": "passed|warning|failed", "message": "...", "details": {...}}` ([schema](schema/exec-output.schema.json)).
 
 ## In CI
 
-Exit codes: `0` healthy, `1` unhealthy (or warnings with `--fail-on warning`), `2` config/usage error, `3` internal
-error.
+Exit codes: `0` healthy, `1` unhealthy (including a run deadline, or warnings with `--fail-on warning`), `2`
+config/usage error, `3` internal error.
 
 On GitHub Actions medic adds error/warning annotations and a step summary automatically (`--ci off` to disable):
 

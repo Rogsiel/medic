@@ -1,0 +1,60 @@
+name: Release smoke
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: v2.20.3
+          args: release --snapshot --clean --skip=before,docker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: medic-release-smoke
+          path: |
+            dist/checksums.txt
+            dist/medic_linux_*.tar.gz
+            dist/medic_darwin_*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  install:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: medic-release-smoke
+          path: ${{ runner.temp }}/medic-release
+      - name: Use the packaged snapshot as the release source
+        run: printf 'MEDIC_BASE_URL=file://%s/medic-release\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Smoke-test the standalone installer
+        env:
+          MEDIC_INSTALL_DIR: ${{ runner.temp }}/standalone-medic
+        run: |
+          sh install.sh
+          "$MEDIC_INSTALL_DIR/medic" --version
+          "$MEDIC_INSTALL_DIR/medic" check exec true --quiet
+      - name: Smoke-test the composite action
+        uses: ./
+        with:
+          args: check exec true --quiet -o junit=action-report.xml
+      - name: Check the composite action ran Medic
+        run: grep -q 'name="exec"' action-report.xml

@@ -17,14 +17,18 @@ func run(t *testing.T, stdin string, args ...string) (int, string, string) {
 	dir := t.TempDir()
 	out, _ := os.Create(filepath.Join(dir, "out"))
 	errf, _ := os.Create(filepath.Join(dir, "err"))
-	t.Setenv("GITHUB_ACTIONS", "")
-	t.Setenv("GITLAB_CI", "")
 	code := Execute("test", args, strings.NewReader(stdin), out, errf)
 	out.Close()
 	errf.Close()
 	o, _ := os.ReadFile(out.Name())
 	e, _ := os.ReadFile(errf.Name())
 	return code, string(o), string(e)
+}
+
+func withoutCI(t *testing.T) {
+	t.Helper()
+	t.Setenv("GITHUB_ACTIONS", "")
+	t.Setenv("GITLAB_CI", "")
 }
 
 const cfg = `version: 1
@@ -39,6 +43,7 @@ checks:
 `
 
 func TestRunExitCodes(t *testing.T) {
+	withoutCI(t)
 	if code, out, _ := run(t, cfg, "-c", "-", "--no-color"); code != 0 || !strings.Contains(out, "healthy") {
 		t.Fatalf("code %d out %q", code, out)
 	}
@@ -57,6 +62,7 @@ func TestRunExitCodes(t *testing.T) {
 }
 
 func TestJSONToStdoutMovesHumanToStderr(t *testing.T) {
+	withoutCI(t)
 	code, out, errOut := run(t, cfg, "-c", "-", "-o", "json=-", "--no-color")
 	if code != 0 {
 		t.Fatal(code)
@@ -70,6 +76,77 @@ func TestJSONToStdoutMovesHumanToStderr(t *testing.T) {
 	}
 }
 
+func TestQuietGitHubAnnotationsLeaveStdoutAsJSON(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("GITHUB_STEP_SUMMARY", filepath.Join(t.TempDir(), "summary.md"))
+	code, out, stderr := run(t, cfg, "-c", "-", "--quiet", "--fail-on", "warning", "-o", "json=-")
+	if code != 1 || !json.Valid([]byte(out)) || !strings.Contains(stderr, "::warning title=medic warn::") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
+func TestValidationRedactsDeclaredSecrets(t *testing.T) {
+	t.Setenv("MEDIC_TEST_SECRET", "unique-\"secret\"")
+	src := "version: 1\nchecks: {a: {type: cpu, timeout: '${MEDIC_TEST_SECRET}'}}\nsecrets: [MEDIC_TEST_SECRET]\n"
+	for _, args := range [][]string{{"-c", "-"}, {"validate", "-c", "-", "--format", "json"}} {
+		code, out, stderr := run(t, src, args...)
+		combined := out + stderr
+		if code != 2 || strings.Contains(combined, "unique-") || !strings.Contains(combined, "***") || !strings.Contains(combined, "checks.a.timeout") {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, out, stderr)
+		}
+	}
+}
+
+func TestReportRedactsPluginDetailKeys(t *testing.T) {
+	withoutCI(t)
+	t.Setenv("MEDIC_TEST_SECRET", "redact-me")
+	src := `version: 1
+secrets: [MEDIC_TEST_SECRET]
+checks:
+  plugin:
+    type: exec
+    tags: ['${MEDIC_TEST_SECRET}']
+    output: json
+    shell: |
+      printf '%s' '{"status":"passed","details":{"top-${MEDIC_TEST_SECRET}":[{"nested-${MEDIC_TEST_SECRET}":"${MEDIC_TEST_SECRET}"}],"keep":42}}'
+`
+	code, out, stderr := run(t, src, "-c", "-", "--quiet", "-o", "json=-")
+	var report struct {
+		Checks []struct {
+			Tags    []string
+			Details map[string]json.RawMessage
+		}
+	}
+	if code != 0 || strings.Contains(out+stderr, "redact-me") || json.Unmarshal([]byte(out), &report) != nil || len(report.Checks) != 1 {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	r := report.Checks[0]
+	var details []map[string]string
+	if len(r.Tags) != 1 || r.Tags[0] != "***" || string(r.Details["keep"]) != "42" || json.Unmarshal(r.Details["top-***"], &details) != nil || len(details) != 1 || details[0]["nested-***"] != "***" {
+		t.Fatalf("incorrectly redacted report: %s", out)
+	}
+}
+
+func TestDeadlineWritesUnhealthyReport(t *testing.T) {
+	withoutCI(t)
+	src := `version: 1
+checks:
+  slow: {type: exec, shell: 'sleep 3', allow_failure: true}
+  next: {type: exec, shell: 'exit 0', depends_on: [slow]}
+`
+	code, out, stderr := run(t, src, "-c", "-", "--deadline", "100ms", "--quiet", "-o", "json=-")
+	var report struct {
+		ExitCode int `json:"exit_code"`
+		Checks   []struct{ Status, Message string }
+	}
+	if code != 1 || json.Unmarshal([]byte(out), &report) != nil || report.ExitCode != code || len(report.Checks) != 2 {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	if report.Checks[0].Status != "failed" || report.Checks[0].Message != "run deadline exceeded" || report.Checks[1].Status != "skipped" {
+		t.Fatalf("unexpected deadline results: %s", out)
+	}
+}
+
 func TestValidateJSON(t *testing.T) {
 	code, out, _ := run(t, "version: 1\nchecks: {a: {type: cpu, timeout: 5}}", "validate", "-c", "-", "--format", "json")
 	if code != 2 || !strings.Contains(out, `"line": 2`) || !strings.Contains(out, "needs a unit") {
@@ -78,6 +155,7 @@ func TestValidateJSON(t *testing.T) {
 }
 
 func TestCheckOneLiner(t *testing.T) {
+	withoutCI(t)
 	if code, out, _ := run(t, "", "check", "exec", "exit 3", "--set", "expect.exit=3", "--no-color"); code != 0 {
 		t.Fatalf("%d %s", code, out)
 	}
