@@ -22,6 +22,7 @@ import (
 	"github.com/Rogsiel/medic/internal/config"
 	"github.com/Rogsiel/medic/internal/docs"
 	"github.com/Rogsiel/medic/internal/output"
+	"github.com/Rogsiel/medic/internal/redact"
 	"github.com/Rogsiel/medic/internal/runner"
 	"github.com/Rogsiel/medic/internal/spec"
 	"github.com/Rogsiel/medic/internal/units"
@@ -62,6 +63,7 @@ func (f durationFlag) Type() string       { return "duration" }
 type runFlags struct {
 	only, skip []string
 	wait       units.Duration
+	deadline   units.Duration
 	watch      units.Duration
 	failOn     string
 	outputs    []string
@@ -79,7 +81,8 @@ func (rf *runFlags) register(cmd *cobra.Command, selection bool) {
 		f.StringSliceVar(&rf.skip, "skip", nil, "skip these check ids or tag:NAME (dependents are skipped too)")
 		f.Var(durationFlag{&rf.watch}, "watch", "re-run every interval (e.g. 10s) until Ctrl-C; retries are disabled")
 	}
-	f.Var(durationFlag{&rf.wait}, "wait", "retry failing checks for up to this long (e.g. 2m) unless they set their own retry")
+	f.Var(durationFlag{&rf.wait}, "wait", "default retry window per check (e.g. 2m); does not override configured retry")
+	f.Var(durationFlag{&rf.deadline}, "deadline", "maximum time for one run, including dependencies, queuing and retries (e.g. 3m)")
 	f.StringVar(&rf.failOn, "fail-on", "", "what fails the run: failure or warning (overrides fail_on)")
 	f.StringArrayVarP(&rf.outputs, "output", "o", nil, "write a report: FORMAT=PATH, PATH '-' = stdout; formats: "+strings.Join(output.Formats, ", ")+" (repeatable)")
 	f.StringVar(&rf.ci, "ci", "auto", "CI integration (GitHub annotations + step summary): auto or off")
@@ -257,6 +260,7 @@ type session struct {
 	sinks   []sink
 	human   *os.File // nil when quiet
 	stdout  *os.File
+	stderr  *os.File
 	ci      output.CI
 	meta    output.Meta
 	color   bool
@@ -284,7 +288,7 @@ func newSession(version string, cfg *config.Config, rf *runFlags, stdout, stderr
 	if err != nil {
 		return nil, err
 	}
-	s := &session{version: version, cfg: cfg, specs: specs, skip: skip, rf: rf, sinks: sinks, stdout: stdout,
+	s := &session{version: version, cfg: cfg, specs: specs, skip: skip, rf: rf, sinks: sinks, stdout: stdout, stderr: stderr,
 		meta: output.Meta{Version: version, FailOn: failOn}}
 	if !rf.quiet {
 		s.human = stdout
@@ -299,7 +303,7 @@ func newSession(version string, cfg *config.Config, rf *runFlags, stdout, stderr
 	return s, nil
 }
 
-func (s *session) options(mask *runner.Masker, noRetry bool) runner.Options {
+func (s *session) options(mask *strings.Replacer, noRetry bool) runner.Options {
 	conc := s.cfg.Concurrency
 	if s.rf.jobs > 0 {
 		conc = s.rf.jobs
@@ -308,6 +312,7 @@ func (s *session) options(mask *runner.Masker, noRetry bool) runner.Options {
 	return runner.Options{
 		Concurrency: conc,
 		Wait:        s.rf.wait.D,
+		Deadline:    s.rf.deadline.D,
 		NoRetry:     noRetry,
 		Skip:        s.skip,
 		Mask:        mask,
@@ -317,7 +322,7 @@ func (s *session) options(mask *runner.Masker, noRetry bool) runner.Options {
 			}
 			if s.rf.verbose || !waiting[e.ID] {
 				waiting[e.ID] = true
-				fmt.Fprintf(s.human, "… %s: attempt %d %s: %s; retrying\n", e.ID, e.Attempt, e.Last.Status, mask.String(e.Last.Message))
+				fmt.Fprintf(s.human, "… %s: attempt %d %s: %s; retrying\n", redact.String(mask, e.ID), e.Attempt, e.Last.Status, redact.String(mask, e.Last.Message))
 			}
 		},
 	}
@@ -333,13 +338,9 @@ func (s *session) emit(rep *runner.Report) error {
 		}
 	}
 	if s.ci == output.GitHub {
-		w := s.stdout
-		if s.human != nil && s.human != s.stdout {
-			w = s.human
-		}
-		output.GitHubAnnotations(w, rep)
+		output.GitHubAnnotations(s.stderr, rep)
 		if err := output.GitHubSummary(rep, s.meta); err != nil && s.human != nil {
-			fmt.Fprintf(s.human, "medic: cannot write step summary: %v\n", err)
+			fmt.Fprintf(s.stderr, "medic: cannot write step summary: %v\n", err)
 		}
 	}
 	return nil
@@ -391,7 +392,7 @@ func runSession(ctx context.Context, version string, cfg *config.Config, rf *run
 	}
 	ctx, cancel := signalContext(ctx)
 	defer cancel()
-	mask := runner.NewMasker(cfg.SecretValues)
+	mask := redact.New(cfg.SecretValues)
 
 	if rf.watch.D > 0 {
 		return s.watch(ctx, mask)
@@ -400,17 +401,17 @@ func runSession(ctx context.Context, version string, cfg *config.Config, rf *run
 	if err := s.emit(rep); err != nil {
 		return err
 	}
-	if ctx.Err() != nil {
-		return &exitError{code: ExitUnhealthy, msg: "interrupted"}
-	}
 	if code := rep.ExitCode(s.meta.FailOn); code != 0 {
+		if code == ExitUnhealthy && ctx.Err() != nil {
+			return &exitError{code: code, msg: "interrupted"}
+		}
 		return &exitError{code: code}
 	}
 	return nil
 }
 
-func (s *session) watch(ctx context.Context, mask *runner.Masker) error {
-	prev := map[string]check.Status{}
+func (s *session) watch(ctx context.Context, mask *strings.Replacer) error {
+	prev := make([]check.Status, len(s.specs))
 	code := 0
 	interactive := s.human != nil && s.human == s.stdout && s.color
 	for {
@@ -425,11 +426,11 @@ func (s *session) watch(ctx context.Context, mask *runner.Masker) error {
 		if err := s.emit(rep); err != nil {
 			return err
 		}
-		for _, r := range rep.Results {
-			if old, ok := prev[r.ID]; ok && old != r.Status {
-				fmt.Fprintf(os.Stderr, "[%s] %s: %s -> %s (%s)\n", time.Now().Format("15:04:05"), r.ID, old, r.Status, r.Message)
+		for i, r := range rep.Results {
+			if old := prev[i]; old != "" && old != r.Status {
+				fmt.Fprintf(s.stderr, "[%s] %s: %s -> %s (%s)\n", time.Now().Format("15:04:05"), r.ID, old, r.Status, r.Message)
 			}
-			prev[r.ID] = r.Status
+			prev[i] = r.Status
 		}
 		if s.human != nil {
 			fmt.Fprintf(s.human, "watching every %s; Ctrl-C to stop\n", s.rf.watch)
@@ -516,7 +517,7 @@ func newList(configPath *string, stdin io.Reader, stdout *os.File) *cobra.Comman
 			if err != nil {
 				return err
 			}
-			mask := runner.NewMasker(cfg.SecretValues)
+			mask := redact.New(cfg.SecretValues)
 			type item struct {
 				ID        string   `json:"id"`
 				Type      string   `json:"type"`
@@ -526,7 +527,7 @@ func newList(configPath *string, stdin io.Reader, stdout *os.File) *cobra.Comman
 			}
 			var items []item
 			for _, s := range cfg.Checks {
-				items = append(items, item{s.ID, s.Type, mask.String(s.Checker.Target()), nonNil(s.DependsOn), nonNil(s.Tags)})
+				items = append(items, item{redact.String(mask, s.ID), s.Type, redact.String(mask, s.Checker.Target()), nonNil(redact.Strings(mask, s.DependsOn)), nonNil(redact.Strings(mask, s.Tags))})
 			}
 			if asJSON {
 				enc := json.NewEncoder(stdout)

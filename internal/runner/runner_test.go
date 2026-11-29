@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Rogsiel/medic/internal/check"
+	"github.com/Rogsiel/medic/internal/redact"
 	"github.com/Rogsiel/medic/internal/units"
 )
 
@@ -161,8 +162,31 @@ func TestSelect(t *testing.T) {
 
 func TestMask(t *testing.T) {
 	f := &fake{statuses: []check.Status{check.Failed}, msg: "token=hunter2 "}
-	rep := Run(context.Background(), []*check.Spec{sp("a", f)}, Options{Concurrency: 1, Mask: NewMasker([]string{"hunter2"})})
+	rep := Run(context.Background(), []*check.Spec{sp("a", f)}, Options{Concurrency: 1, Mask: redact.New([]string{"hunter2"})})
 	if strings.Contains(rep.Results[0].Message, "hunter2") {
 		t.Fatal("secret leaked")
+	}
+}
+
+func TestRunDeadlineStopsActiveAndDependentChecks(t *testing.T) {
+	active := &fake{statuses: []check.Status{check.Passed}, sleep: 3 * time.Second, ignoreCtx: true}
+	dependent := ok()
+	rep := Run(context.Background(), []*check.Spec{sp("active", active), sp("dependent", dependent, "active")}, Options{Concurrency: 1, Deadline: 100 * time.Millisecond})
+	m := byID(rep)
+	if rep.Duration > time.Second || rep.ExitCode("failure") != 1 || m["active"].Status != check.Failed || m["active"].Message != "run deadline exceeded" {
+		t.Fatalf("deadline report: %+v", rep)
+	}
+	if m["dependent"].Status != check.Skipped || m["dependent"].Attempts != 0 || dependent.calls.Load() != 0 {
+		t.Fatalf("dependent ran after deadline: %+v", m["dependent"])
+	}
+}
+
+func TestCancelledRunDoesNotStartChecks(t *testing.T) {
+	queued := ok()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rep := Run(ctx, []*check.Spec{sp("queued", queued)}, Options{Concurrency: 1})
+	if r := rep.Results[0]; r.Status != check.Skipped || r.Attempts != 0 || queued.calls.Load() != 0 || rep.ExitCode("failure") != 1 {
+		t.Fatalf("cancelled report: %+v", rep)
 	}
 }

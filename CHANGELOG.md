@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Redact declared secret values from config diagnostics and structured check reports, including detail keys.
+- Send GitHub Actions annotations to stderr so quiet JSON output stays parseable.
+- Add `--deadline` to cap a run across dependencies, queued checks and retries; `--wait` remains per check.
+- Smoke-test packaged releases through the installer and composite action on Linux and macOS before publishing.
+
 ## 0.2.0
 
 Rewritten in Go. medic is now a single static binary (Linux, macOS, Windows; amd64, arm64), with a Docker image,

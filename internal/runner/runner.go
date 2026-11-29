@@ -44,6 +44,7 @@ type Report struct {
 	StartedAt time.Time
 	Duration  time.Duration
 	Results   []Result // in config order
+	cancelled bool
 }
 
 // Count returns the number of results with status s.
@@ -62,7 +63,7 @@ func (r *Report) ExitCode(failOn string) int {
 	switch {
 	case r.Count(check.Error) > 0:
 		return 3
-	case r.Count(check.Failed) > 0:
+	case r.cancelled || r.Count(check.Failed) > 0:
 		return 1
 	case failOn == "warning" && r.Count(check.Warning) > 0:
 		return 1
@@ -91,13 +92,15 @@ type Event struct {
 // Options configure a run.
 type Options struct {
 	Concurrency int
-	// Wait is the default retry deadline for checks without their own retry.
+	// Wait is the default per-check retry window for checks without their own retry.
 	Wait time.Duration
+	// Deadline bounds a run, including checks queued or waiting on dependencies.
+	Deadline time.Duration
 	// NoRetry disables retries (watch mode).
 	NoRetry bool
 	// Skip lists ids to report as skipped (with their dependents).
 	Skip    map[string]bool
-	Mask    *Masker
+	Mask    *strings.Replacer
 	OnEvent func(Event)
 }
 
@@ -114,6 +117,11 @@ func Run(ctx context.Context, specs []*check.Spec, opts Options) *Report {
 		opts.Concurrency = 1
 	}
 	start := time.Now()
+	if opts.Deadline > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, start.Add(opts.Deadline))
+		defer cancel()
+	}
 	nodes := make(map[string]*node, len(specs))
 	for _, s := range specs {
 		nodes[s.ID] = &node{spec: s, done: make(chan struct{})}
@@ -136,13 +144,13 @@ func Run(ctx context.Context, specs []*check.Spec, opts Options) *Report {
 			defer wg.Done()
 			defer close(n.done)
 			n.res = execute(ctx, n.spec, nodes, sem, opts, emit)
-			opts.Mask.Result(&n.res)
+			maskResult(opts.Mask, &n.res)
 			emit(Event{Kind: Finished, ID: n.spec.ID, Result: &n.res})
 		}()
 	}
 	wg.Wait()
 
-	rep := &Report{StartedAt: start, Duration: time.Since(start)}
+	rep := &Report{StartedAt: start, Duration: time.Since(start), cancelled: ctx.Err() != nil}
 	for _, s := range specs {
 		rep.Results = append(rep.Results, nodes[s.ID].res)
 	}
@@ -161,6 +169,13 @@ func base(s *check.Spec) Result {
 	return Result{ID: s.ID, Name: s.DisplayName(), Type: s.Type, Target: s.Checker.Target(), DependsOn: deps, Tags: tags, Details: map[string]any{}}
 }
 
+func stopped(ctx context.Context) string {
+	if ctx.Err() == context.DeadlineExceeded {
+		return "run deadline exceeded"
+	}
+	return "run cancelled"
+}
+
 func execute(ctx context.Context, s *check.Spec, nodes map[string]*node, sem chan struct{}, opts Options, emit func(Event)) Result {
 	res := base(s)
 	if opts.Skip[s.ID] {
@@ -174,12 +189,16 @@ func execute(ctx context.Context, s *check.Spec, nodes map[string]*node, sem cha
 		select {
 		case <-dn.done:
 		case <-ctx.Done():
-			res.Status, res.Message = check.Skipped, "run cancelled"
+			res.Status, res.Message = check.Skipped, stopped(ctx)
 			return res
 		}
 		if !dn.res.Status.Healthy() {
 			blocked = append(blocked, fmt.Sprintf("%s %s", dep, dn.res.Status))
 		}
+	}
+	if ctx.Err() != nil {
+		res.Status, res.Message = check.Skipped, stopped(ctx)
+		return res
 	}
 	if len(blocked) > 0 {
 		res.Status, res.Message = check.Skipped, "dependency "+strings.Join(blocked, ", ")
@@ -187,16 +206,19 @@ func execute(ctx context.Context, s *check.Spec, nodes map[string]*node, sem cha
 	}
 
 	// Retry policy.
-	maxAttempts, deadline := 1, time.Time{}
+	maxAttempts, retryFor := 1, time.Duration(0)
 	interval := DefaultRetryInterval
 	if !opts.NoRetry {
 		switch {
 		case s.Retry != nil && s.Retry.Until != nil:
-			maxAttempts, deadline = 0, time.Now().Add(s.Retry.Until.D)
+			retryFor = s.Retry.Until.D
+			if retryFor > 0 {
+				maxAttempts = 0
+			}
 		case s.Retry != nil:
 			maxAttempts = s.Retry.Attempts
 		case opts.Wait > 0:
-			maxAttempts, deadline = 0, time.Now().Add(opts.Wait)
+			maxAttempts, retryFor = 0, opts.Wait
 		}
 		if s.Retry != nil && s.Retry.Interval.D > 0 {
 			interval = s.Retry.Interval.D
@@ -208,33 +230,50 @@ func execute(ctx context.Context, s *check.Spec, nodes map[string]*node, sem cha
 		timeout = s.Timeout.D
 	}
 	started := time.Now()
+	var deadline time.Time
 	var last check.Result
 	for attempt := 1; ; attempt++ {
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return stopResult(ctx, res, started)
+		}
+		if ctx.Err() != nil {
+			<-sem
+			return stopResult(ctx, res, started)
+		}
+		if attempt > 1 && !deadline.IsZero() && !time.Now().Before(deadline) {
+			<-sem
+			break
+		}
 		if attempt == 1 {
+			if retryFor > 0 {
+				deadline = time.Now().Add(retryFor)
+			}
 			emit(Event{Kind: Started, ID: s.ID, Attempt: 1})
 		}
 		last = attempt1(ctx, s.Checker, timeout)
 		<-sem
 		res.Attempts = attempt
 
-		if last.Status != check.Failed || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return stopResult(ctx, res, started)
+		}
+		if last.Status != check.Failed {
 			break
 		}
 		if maxAttempts > 0 && attempt >= maxAttempts {
 			break
 		}
 		wait := interval + time.Duration(rand.Int64N(int64(interval)/10+1))
-		if maxAttempts == 0 && time.Now().Add(wait).After(deadline) {
+		if !deadline.IsZero() && time.Now().Add(wait).After(deadline) {
 			break
 		}
 		emit(Event{Kind: Retrying, ID: s.ID, Attempt: attempt, Last: last})
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
-		}
-		if ctx.Err() != nil {
-			break
+			return stopResult(ctx, res, started)
 		}
 	}
 	res.Duration = time.Since(started)
@@ -249,6 +288,15 @@ func execute(ctx context.Context, s *check.Spec, nodes map[string]*node, sem cha
 		res.Status = check.Warning
 		res.Message = "allowed failure: " + res.Message
 		res.Details["allowed_failure"] = true
+	}
+	return res
+}
+
+func stopResult(ctx context.Context, res Result, started time.Time) Result {
+	res.Status, res.Message = check.Skipped, stopped(ctx)
+	if res.Attempts > 0 {
+		res.Status = check.Failed
+		res.Duration = time.Since(started)
 	}
 	return res
 }
@@ -282,6 +330,8 @@ func attempt1(ctx context.Context, c check.Checker, timeout time.Duration) check
 			r.Message = fmt.Sprintf("timed out after %s: %s", units.FormatDuration(timeout), r.Message)
 		}
 		return r
+	case <-ctx.Done():
+		return check.Result{Status: check.Failed, Message: stopped(ctx)}
 	case <-time.After(timeout + Grace):
 		return check.Result{Status: check.Failed, Message: fmt.Sprintf("timed out after %s", units.FormatDuration(timeout)),
 			Remediation: "The target did not respond in time; raise 'timeout' if it is legitimately slow."}
