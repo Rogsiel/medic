@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,6 +59,124 @@ func TestRunExitCodes(t *testing.T) {
 	}
 	if code, _, _ := run(t, cfg, "-c", "-", "--bogus"); code != 2 {
 		t.Fatalf("bad flag: %d", code)
+	}
+}
+
+type junitXML struct {
+	XMLName  xml.Name `xml:"testsuite"`
+	Tests    int      `xml:"tests,attr"`
+	Failures int      `xml:"failures,attr"`
+	Errors   int      `xml:"errors,attr"`
+	Skipped  int      `xml:"skipped,attr"`
+	Cases    []struct {
+		Name    string `xml:"name,attr"`
+		Failure *struct {
+			Message string `xml:"message,attr"`
+		} `xml:"failure"`
+		Error     *struct{} `xml:"error"`
+		Skipped   *struct{} `xml:"skipped"`
+		SystemOut string    `xml:"system-out"`
+	} `xml:"testcase"`
+}
+
+func decodeJUnit(t *testing.T, path string) junitXML {
+	t.Helper()
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var j junitXML
+	if err := xml.Unmarshal(src, &j); err != nil {
+		t.Fatalf("invalid JUnit XML %s: %v\n%s", path, err, src)
+	}
+	return j
+}
+
+func TestJUnitWarningPolicyOverrides(t *testing.T) {
+	withoutCI(t)
+	const strictCfg = "fail_on: warning\n" + cfg
+	for _, tc := range []struct {
+		name        string
+		src         string
+		args        []string
+		wantCode    int
+		wantFailOn  string
+		wantFailure int
+		warnFails   bool
+	}{
+		{"default config", cfg, nil, 0, "failure", 0, false},
+		{"config fail_on warning", strictCfg, nil, 1, "warning", 1, true},
+		{"cli fail-on warning", cfg, []string{"--fail-on", "warning"}, 1, "warning", 1, true},
+		{"cli fail-on failure overrides config", strictCfg, []string{"--fail-on", "failure"}, 0, "failure", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			junitPath := filepath.Join(dir, "medic.xml")
+			jsonPath := filepath.Join(dir, "medic.json")
+			args := append([]string{"-c", "-", "--quiet", "--no-color", "-o", "junit=" + junitPath, "-o", "json=" + jsonPath}, tc.args...)
+			code, out, errOut := run(t, tc.src, args...)
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d (stdout %q, stderr %q)", code, tc.wantCode, out, errOut)
+			}
+
+			j := decodeJUnit(t, junitPath)
+			if j.Tests != 2 || j.Failures != tc.wantFailure || j.Errors != 0 || j.Skipped != 0 {
+				t.Fatalf("suite counts: %+v", j)
+			}
+			seen := map[string]bool{}
+			for _, c := range j.Cases {
+				seen[c.Name] = true
+				switch c.Name {
+				case "ok":
+					if c.Failure != nil || c.Error != nil || c.Skipped != nil || c.SystemOut != "" {
+						t.Fatalf("passed case: %+v", c)
+					}
+				case "warn":
+					if tc.warnFails {
+						if c.Failure == nil || c.SystemOut != "" {
+							t.Fatalf("warn should be a failure: %+v", c)
+						}
+					} else if c.Failure != nil || !strings.Contains(c.SystemOut, "WARNING: ") {
+						t.Fatalf("warn should pass with a note: %+v", c)
+					}
+				default:
+					t.Fatalf("unexpected case %q", c.Name)
+				}
+			}
+			if !seen["ok"] || !seen["warn"] {
+				t.Fatalf("missing cases: %+v", j.Cases)
+			}
+
+			src, err := os.ReadFile(jsonPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rep struct {
+				FailOn   string `json:"fail_on"`
+				ExitCode int    `json:"exit_code"`
+				Summary  struct {
+					Passed  int `json:"passed"`
+					Warning int `json:"warning"`
+				} `json:"summary"`
+				Checks []struct {
+					ID      string `json:"id"`
+					Status  string `json:"status"`
+					Message string `json:"message"`
+				} `json:"checks"`
+			}
+			if err := json.Unmarshal(src, &rep); err != nil {
+				t.Fatal(err)
+			}
+			if rep.FailOn != tc.wantFailOn || rep.ExitCode != tc.wantCode ||
+				rep.Summary.Passed != 1 || rep.Summary.Warning != 1 {
+				t.Fatalf("JSON report: %+v", rep)
+			}
+			for _, c := range rep.Checks {
+				if c.ID == "warn" && (c.Status != "warning" || !strings.HasPrefix(c.Message, "allowed failure: ")) {
+					t.Fatalf("warning status not preserved: %+v", c)
+				}
+			}
+		})
 	}
 }
 

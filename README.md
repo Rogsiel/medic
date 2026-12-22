@@ -126,9 +126,11 @@ GitLab CI:
 ```yaml
 smoke-test:
   image: ghcr.io/rogsiel/medic:0.2.0
-  script: [medic --wait 2m -o junit=medic.xml]
+  entrypoint: [""]  # the image entrypoint is medic; a shell job needs the default
+  script: [medic --wait 2m -o junit=medic.xml -o json=medic.json]
   artifacts:
     when: always
+    paths: [medic.json]
     reports: { junit: medic.xml }
 ```
 

@@ -174,7 +174,8 @@ pass or warn; if one fails or is skipped, the dependent is skipped. ` + "`timeou
 repeats a failing check (` + "`{until: 60s}`" + ` or ` + "`{attempts: 3}`" + `). ` + "`--wait 2m`" + ` supplies a per-check
 retry window to checks without their own retry. This window starts with the first attempt and does not cut off an
 attempt already in progress. Use ` + "`--deadline 3m`" + ` to cap the entire run, including queued checks, dependencies
-and retries. On expiry, unfinished checks that started fail and those that never started are skipped. The run exits
+and retries. On expiry, a check that had already started fails and one that never started (queued or waiting on a
+dependency) is skipped with ` + "`run deadline exceeded`" + `; it never becomes a warning or failure. The run exits
 unhealthy even if the active check has ` + "`allow_failure`" + `. In watch mode the deadline applies to each iteration.
 
 ## Exit codes

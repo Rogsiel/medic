@@ -34,7 +34,7 @@ func Write(w io.Writer, format string, rep *runner.Report, meta Meta) error {
 	case "json":
 		return JSON(w, rep, meta)
 	case "junit":
-		return JUnit(w, rep)
+		return JUnit(w, rep, meta)
 	case "md":
 		return Markdown(w, rep, meta)
 	case "text":
@@ -127,10 +127,16 @@ type junitMessage struct {
 	Text    string `xml:",chardata"`
 }
 
-// JUnit writes a JUnit XML testsuite. Warnings pass with a system-out note.
-func JUnit(w io.Writer, rep *runner.Report) error {
+// JUnit writes a JUnit XML testsuite. Warnings pass with a system-out note,
+// or count as failures when the effective policy is fail_on: warning.
+func JUnit(w io.Writer, rep *runner.Report, meta Meta) error {
+	strict := meta.FailOn == "warning"
+	failures := rep.Count(check.Failed)
+	if strict {
+		failures += rep.Count(check.Warning)
+	}
 	s := junitSuite{
-		Name: "medic", Tests: len(rep.Results), Failures: rep.Count(check.Failed), Errors: rep.Count(check.Error),
+		Name: "medic", Tests: len(rep.Results), Failures: failures, Errors: rep.Count(check.Error),
 		Skipped: rep.Count(check.Skipped), Time: fmt.Sprintf("%.3f", rep.Duration.Seconds()),
 		Timestamp: rep.StartedAt.UTC().Format("2006-01-02T15:04:05Z"),
 	}
@@ -151,7 +157,11 @@ func JUnit(w io.Writer, rep *runner.Report) error {
 		case check.Skipped:
 			c.Skipped = &junitMessage{Message: r.Message}
 		case check.Warning:
-			c.SystemOut = "WARNING: " + r.Message
+			if strict {
+				c.Failure = &junitMessage{Message: r.Message, Text: body}
+			} else {
+				c.SystemOut = "WARNING: " + r.Message
+			}
 		}
 		s.Cases = append(s.Cases, c)
 	}

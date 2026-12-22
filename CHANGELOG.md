@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report warnings as JUnit failures under `fail_on: warning` / `--fail-on warning`, so JUnit matches the run
+  verdict; JSON reports keep the `warning` status in both modes.
 - Redact declared secret values from config diagnostics and structured check reports, including detail keys.
 - Send GitHub Actions annotations to stderr so quiet JSON output stays parseable.
 - Add `--deadline` to cap a run across dependencies, queued checks and retries; `--wait` remains per check.
